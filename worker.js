@@ -49,9 +49,9 @@ async function refreshCache(url, cache, key) {
   } catch (_) {}
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // MoviesHub helpers
-// ---------------------------------------------------------------------------
+// ===========================================================================
 async function mhFetch(url) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), MH_TIMEOUT_MS);
@@ -66,7 +66,7 @@ async function mhFetch(url) {
   }
 }
 
-async function mhCatalog(query, limit = 20) {
+async function mhCatalog(query, limit = 40) {
   const u = new URL(`${MH_BASE}/api/catalog`);
   u.searchParams.set("page", "1");
   u.searchParams.set("limit", String(limit));
@@ -80,6 +80,7 @@ async function mhCatalog(query, limit = 20) {
 }
 
 async function mhExtract(slug, index = 0) {
+  if (!slug) return [];
   const u = new URL(`${MH_BASE}/api/extract-downloads`);
   u.searchParams.set("slug", slug);
   u.searchParams.set("index", String(index));
@@ -91,38 +92,99 @@ async function mhExtract(slug, index = 0) {
   } catch (_) { return []; }
 }
 
+function normalize(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function queryVariants(title, year) {
+  const clean = String(title || "").trim();
+  if (!clean) return [];
+  const noPunct = clean.replace(/[:'’"!?.,\-–—()]/g, " ").replace(/\s+/g, " ").trim();
+  const firstWord = clean.split(/[\s:]/)[0];
+  const out = new Set();
+  if (clean) out.add(clean);
+  if (noPunct && noPunct !== clean) out.add(noPunct);
+  if (year) {
+    out.add(`${noPunct} ${year}`.trim());
+    out.add(`${clean} ${year}`.trim());
+  }
+  if (firstWord && firstWord.length >= 4) out.add(firstWord);
+  return [...out];
+}
+
 function mhScore(item, title, year) {
-  let s = 0;
-  const itT = String(item.title || "").toLowerCase();
+  const itT = normalize(item.title);
   const itY = String(item.year || "");
-  if (title && itT.includes(title.toLowerCase())) s += 2;
-  if (year && year === itY) s += 3;
+  const wantT = normalize(title);
+  let s = 0;
+  if (!wantT) return s;
+
+  if (itT.includes(wantT)) s += 10;
+
+  const wantTokens = wantT.split(" ").filter(w => w.length >= 3);
+  const haveTokens = new Set(itT.split(" "));
+  const hits = wantTokens.filter(w => haveTokens.has(w)).length;
+  if (wantTokens.length) s += (hits / wantTokens.length) * 8;
+
+  if (year && itY === year) s += 6;
+  else if (year && itY && Math.abs(Number(itY) - Number(year)) <= 1) s += 2;
+  if (year && itT.includes(year)) s += 2;
+
   return s;
 }
 
+// Try multiple query variants, rank candidates, then try each slug until
+// one actually returns links. Works for movies AND TV/web series.
 async function mhLookup(title, year, index = 0) {
-  const items = await mhCatalog(title);
-  if (!items.length) return { slug: null, candidates: [], links: [] };
-  const ranked = [...items].sort(
-    (a, b) => mhScore(b, title, year) - mhScore(a, title, year)
-  );
-  const best = ranked[0];
-  const links = await mhExtract(best.slug, index);
+  const variants = queryVariants(title, year);
+  const seenSlugs = new Set();
+  const ranked = [];
+
+  for (const q of variants) {
+    const items = await mhCatalog(q);
+    for (const it of items) {
+      if (!it.slug || seenSlugs.has(it.slug)) continue;
+      seenSlugs.add(it.slug);
+      ranked.push({ item: it, score: mhScore(it, title, year) });
+    }
+    // If we already have a high-confidence match, stop querying more variants.
+    if (ranked.some(r => r.score >= 14)) break;
+  }
+
+  ranked.sort((a, b) => b.score - a.score);
+  const topCandidates = ranked.slice(0, 8);
+
+  // Try each candidate slug until one returns links.
+  for (const { item } of topCandidates) {
+    const links = await mhExtract(item.slug, index);
+    if (links.length) {
+      return {
+        slug: item.slug,
+        matched_title: item.title,
+        matched_year: item.year,
+        candidates: topCandidates.map(x => x.item.slug),
+        links
+      };
+    }
+  }
+
+  // Nothing returned links; return metadata for debugging.
   return {
-    slug: best.slug,
-    matched_title: best.title,
-    matched_year: best.year,
-    candidates: ranked.slice(0, 5).map(x => x.slug),
-    links
+    slug: topCandidates[0]?.item?.slug || null,
+    matched_title: topCandidates[0]?.item?.title || null,
+    matched_year: topCandidates[0]?.item?.year || null,
+    candidates: topCandidates.map(x => x.item.slug),
+    links: []
   };
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // TMDB fetch (cached via the same edge cache the passthrough uses)
-// ---------------------------------------------------------------------------
-async function fetchTmdbMovie(movieId, cache, ctx) {
-  const url = `${TMDB_BASE}/movie/${movieId}?api_key=${TMDB_API_KEY}`;
-  const cacheKey = new Request(`https://tmdb.local/movie/${movieId}`);
+// ===========================================================================
+async function fetchTmdbTitle(type, id, cache, ctx) {
+  // type: "movie" | "tv"
+  const url = `${TMDB_BASE}/${type}/${id}?api_key=${TMDB_API_KEY}`;
+  const cacheKey = new Request(`https://tmdb.local/${type}/${id}`);
 
   const cached = await cache.match(cacheKey);
   const now = Date.now();
@@ -160,22 +222,29 @@ async function fetchTmdbMovie(movieId, cache, ctx) {
   return JSON.parse(body);
 }
 
-// ---------------------------------------------------------------------------
-// /download/<tmdb_id>
-// ---------------------------------------------------------------------------
-async function handleDownload(movieId, incoming, cache, ctx) {
+// ===========================================================================
+// Download handler — supports /download/<id> (movie), /download/movie/<id>,
+// /download/tv/<id>
+// ===========================================================================
+async function handleDownload(type, movieId, incoming, cache, ctx) {
   if (!/^\d+$/.test(movieId)) {
-    return makeResponse(JSON.stringify({ error: "invalid movie id" }), 400);
+    return makeResponse(JSON.stringify({ error: "invalid id" }), 400);
   }
+  if (type !== "movie" && type !== "tv") {
+    return makeResponse(JSON.stringify({ error: "invalid type" }), 400);
+  }
+
   const index = Number(incoming.searchParams.get("index") || 0);
 
-  const tmdb = await fetchTmdbMovie(movieId, cache, ctx);
+  const tmdb = await fetchTmdbTitle(type, movieId, cache, ctx);
   if (!tmdb) {
     return makeResponse(JSON.stringify({ error: "tmdb lookup failed" }), 502);
   }
 
-  const title = tmdb.title || tmdb.original_title || "";
-  const year = String(tmdb.release_date || "").slice(0, 4);
+  // TV uses `name` + `first_air_date`; movie uses `title` + `release_date`.
+  const title = tmdb.title || tmdb.name || tmdb.original_title || tmdb.original_name || "";
+  const year = String(tmdb.release_date || tmdb.first_air_date || "").slice(0, 4);
+
   if (!title) {
     return makeResponse(JSON.stringify({ error: "no title on tmdb record" }), 422);
   }
@@ -184,6 +253,7 @@ async function handleDownload(movieId, incoming, cache, ctx) {
 
   return makeResponse(JSON.stringify({
     tmdb_id: movieId,
+    type,
     title,
     year,
     tmdb_poster: tmdb.poster_path
@@ -198,9 +268,9 @@ async function handleDownload(movieId, incoming, cache, ctx) {
   }), 200);
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Worker entry
-// ---------------------------------------------------------------------------
+// ===========================================================================
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -214,10 +284,14 @@ export default {
     const path = incoming.pathname.replace(/^\/+/, "");
     const cache = caches.default;
 
-    // ===== /download/<tmdb_id> =====
-    const dlMatch = path.match(/^download\/(\d+)\/?$/);
-    if (dlMatch) {
-      return handleDownload(dlMatch[1], incoming, cache, ctx);
+    // ===== /download/<id> or /download/movie/<id> or /download/tv/<id> =====
+    const dlTyped = path.match(/^download\/(movie|tv)\/(\d+)\/?$/);
+    if (dlTyped) {
+      return handleDownload(dlTyped[1], dlTyped[2], incoming, cache, ctx);
+    }
+    const dlMovie = path.match(/^download\/(\d+)\/?$/);
+    if (dlMovie) {
+      return handleDownload("movie", dlMovie[1], incoming, cache, ctx);
     }
 
     // ===== /mh/* (raw MoviesHub passthrough for debugging) =====
