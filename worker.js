@@ -2,6 +2,37 @@ const TMDB_API_KEY = "f6b751485424dfaf5343f71c9ce97f49";
 const TMDB_BASE = "https://api.themoviedb.org/3";
 const MAX_STALE = 7 * 24 * 60 * 60;
 
+// ---------------------------------------------------------------------------
+// Origin allowlist — only these sites may call the worker.
+// ---------------------------------------------------------------------------
+const ALLOWED_ORIGINS = [
+  "https://flixdekho.in",
+  "https://www.flixdekho.in",
+  "https://flixdekho.pages.dev"
+];
+// Any *.flixdekho.pages.dev preview subdomain is also allowed.
+const ALLOWED_ORIGIN_PATTERNS = [
+  /^https:\/\/[a-z0-9-]+\.flixdekho\.pages\.dev$/i
+];
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  const o = String(origin).trim().replace(/\/$/, "");
+  if (ALLOWED_ORIGINS.includes(o)) return true;
+  return ALLOWED_ORIGIN_PATTERNS.some(re => re.test(o));
+}
+
+function corsHeadersFor(origin) {
+  const allow = isAllowedOrigin(origin) ? origin : ALLOWED_ORIGINS[0];
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin"
+  };
+}
+
 // MoviesHub — piracy aggregator. Enable only if you own the site
 // or have written permission. Never expose publicly.
 const MH_BASE = "https://www.movieshub.in";
@@ -12,13 +43,6 @@ const MH_HEADERS = {
 };
 const MH_TIMEOUT_MS = 12000;
 
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Access-Control-Max-Age": "86400"
-};
-
 function getTTL(path) {
   if (path.includes("/configuration")) return 86400;
   if (/\/(movie|tv)\/\d+/.test(path)) return 3600;
@@ -28,10 +52,14 @@ function getTTL(path) {
   return 600;
 }
 
-function makeResponse(body, status, extra = {}) {
+function makeResponse(body, status, extra = {}, origin = null) {
   return new Response(body, {
     status,
-    headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", ...extra }
+    headers: {
+      ...corsHeadersFor(origin),
+      "Content-Type": "application/json; charset=utf-8",
+      ...extra
+    }
   });
 }
 
@@ -40,7 +68,6 @@ async function refreshCache(url, cache, key) {
     const response = await fetch(url);
     if (!response.ok) return;
     const headers = {
-      ...CORS,
       "Content-Type": "application/json; charset=utf-8",
       "X-MD-Fetched-At": String(Date.now())
     };
@@ -133,8 +160,6 @@ function mhScore(item, title, year) {
   return s;
 }
 
-// Try multiple query variants, rank candidates, then try each slug until
-// one actually returns links. Works for movies AND TV/web series.
 async function mhLookup(title, year, index = 0) {
   const variants = queryVariants(title, year);
   const seenSlugs = new Set();
@@ -147,14 +172,12 @@ async function mhLookup(title, year, index = 0) {
       seenSlugs.add(it.slug);
       ranked.push({ item: it, score: mhScore(it, title, year) });
     }
-    // If we already have a high-confidence match, stop querying more variants.
     if (ranked.some(r => r.score >= 14)) break;
   }
 
   ranked.sort((a, b) => b.score - a.score);
   const topCandidates = ranked.slice(0, 8);
 
-  // Try each candidate slug until one returns links.
   for (const { item } of topCandidates) {
     const links = await mhExtract(item.slug, index);
     if (links.length) {
@@ -168,7 +191,6 @@ async function mhLookup(title, year, index = 0) {
     }
   }
 
-  // Nothing returned links; return metadata for debugging.
   return {
     slug: topCandidates[0]?.item?.slug || null,
     matched_title: topCandidates[0]?.item?.title || null,
@@ -179,10 +201,9 @@ async function mhLookup(title, year, index = 0) {
 }
 
 // ===========================================================================
-// TMDB fetch (cached via the same edge cache the passthrough uses)
+// TMDB fetch (cached)
 // ===========================================================================
 async function fetchTmdbTitle(type, id, cache, ctx) {
-  // type: "movie" | "tv"
   const url = `${TMDB_BASE}/${type}/${id}?api_key=${TMDB_API_KEY}`;
   const cacheKey = new Request(`https://tmdb.local/${type}/${id}`);
 
@@ -223,30 +244,28 @@ async function fetchTmdbTitle(type, id, cache, ctx) {
 }
 
 // ===========================================================================
-// Download handler — supports /download/<id> (movie), /download/movie/<id>,
-// /download/tv/<id>
+// Download handler
 // ===========================================================================
-async function handleDownload(type, movieId, incoming, cache, ctx) {
+async function handleDownload(type, movieId, incoming, cache, ctx, origin) {
   if (!/^\d+$/.test(movieId)) {
-    return makeResponse(JSON.stringify({ error: "invalid id" }), 400);
+    return makeResponse(JSON.stringify({ error: "invalid id" }), 400, {}, origin);
   }
   if (type !== "movie" && type !== "tv") {
-    return makeResponse(JSON.stringify({ error: "invalid type" }), 400);
+    return makeResponse(JSON.stringify({ error: "invalid type" }), 400, {}, origin);
   }
 
   const index = Number(incoming.searchParams.get("index") || 0);
 
   const tmdb = await fetchTmdbTitle(type, movieId, cache, ctx);
   if (!tmdb) {
-    return makeResponse(JSON.stringify({ error: "tmdb lookup failed" }), 502);
+    return makeResponse(JSON.stringify({ error: "tmdb lookup failed" }), 502, {}, origin);
   }
 
-  // TV uses `name` + `first_air_date`; movie uses `title` + `release_date`.
   const title = tmdb.title || tmdb.name || tmdb.original_title || tmdb.original_name || "";
   const year = String(tmdb.release_date || tmdb.first_air_date || "").slice(0, 4);
 
   if (!title) {
-    return makeResponse(JSON.stringify({ error: "no title on tmdb record" }), 422);
+    return makeResponse(JSON.stringify({ error: "no title on tmdb record" }), 422, {}, origin);
   }
 
   const result = await mhLookup(title, year, index);
@@ -265,7 +284,7 @@ async function handleDownload(type, movieId, incoming, cache, ctx) {
     candidates: result.candidates,
     links: result.links,
     count: result.links.length
-  }), 200);
+  }), 200, {}, origin);
 }
 
 // ===========================================================================
@@ -273,11 +292,31 @@ async function handleDownload(type, movieId, incoming, cache, ctx) {
 // ===========================================================================
 export default {
   async fetch(request, env, ctx) {
+    const origin = request.headers.get("Origin") || "";
+    const allowed = isAllowedOrigin(origin);
+
+    // Preflight — browser CORS handshake
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS });
+      return new Response(null, { status: 204, headers: corsHeadersFor(origin) });
     }
+
+    // Only allow listed origins. Server-to-server / curl with no Origin header
+    // is allowed (private testing); browser calls from other sites are blocked.
+    if (origin && !allowed) {
+      return new Response(
+        JSON.stringify({ error: "origin not allowed", origin }),
+        {
+          status: 403,
+          headers: {
+            ...corsHeadersFor(origin),
+            "Content-Type": "application/json; charset=utf-8"
+          }
+        }
+      );
+    }
+
     if (request.method !== "GET") {
-      return makeResponse(JSON.stringify({ error: "Method not allowed" }), 405);
+      return makeResponse(JSON.stringify({ error: "Method not allowed" }), 405, {}, origin);
     }
 
     const incoming = new URL(request.url);
@@ -287,11 +326,11 @@ export default {
     // ===== /download/<id> or /download/movie/<id> or /download/tv/<id> =====
     const dlTyped = path.match(/^download\/(movie|tv)\/(\d+)\/?$/);
     if (dlTyped) {
-      return handleDownload(dlTyped[1], dlTyped[2], incoming, cache, ctx);
+      return handleDownload(dlTyped[1], dlTyped[2], incoming, cache, ctx, origin);
     }
     const dlMovie = path.match(/^download\/(\d+)\/?$/);
     if (dlMovie) {
-      return handleDownload("movie", dlMovie[1], incoming, cache, ctx);
+      return handleDownload("movie", dlMovie[1], incoming, cache, ctx, origin);
     }
 
     // ===== /mh/* (raw MoviesHub passthrough for debugging) =====
@@ -300,19 +339,19 @@ export default {
       const slug = incoming.searchParams.get("slug");
       const index = Number(incoming.searchParams.get("index") || 0);
       if (path === "mh/catalog") {
-        if (!q) return makeResponse(JSON.stringify({ error: "missing q" }), 400);
-        return makeResponse(JSON.stringify({ items: await mhCatalog(q) }), 200);
+        if (!q) return makeResponse(JSON.stringify({ error: "missing q" }), 400, {}, origin);
+        return makeResponse(JSON.stringify({ items: await mhCatalog(q) }), 200, {}, origin);
       }
-      if (!slug) return makeResponse(JSON.stringify({ error: "missing slug" }), 400);
-      return makeResponse(JSON.stringify({ slug, index, links: await mhExtract(slug, index) }), 200);
+      if (!slug) return makeResponse(JSON.stringify({ error: "missing slug" }), 400, {}, origin);
+      return makeResponse(JSON.stringify({ slug, index, links: await mhExtract(slug, index) }), 200, {}, origin);
     }
 
-    // ===== TMDB passthrough (unchanged) =====
+    // ===== TMDB passthrough =====
     if (!TMDB_API_KEY || TMDB_API_KEY === "PASTE_YOUR_TMDB_API_KEY_HERE") {
-      return makeResponse(JSON.stringify({ error: "TMDB API key not configured" }), 500);
+      return makeResponse(JSON.stringify({ error: "TMDB API key not configured" }), 500, {}, origin);
     }
     if (!path.startsWith("3/") || path.includes("..") || path.includes("\\")) {
-      return makeResponse(JSON.stringify({ error: "Invalid API path" }), 400);
+      return makeResponse(JSON.stringify({ error: "Invalid API path" }), 400, {}, origin);
     }
 
     const tmdbURL = new URL(`${TMDB_BASE}/${path.slice(2)}`);
@@ -333,30 +372,30 @@ export default {
       const fetchedAt = Number(cached.headers.get("X-MD-Fetched-At") || 0);
       const age = fetchedAt ? (now - fetchedAt) / 1000 : Infinity;
       if (age <= ttl) {
-        return makeResponse(await cached.text(), 200, { "X-MD-Cache": "HIT" });
+        return makeResponse(await cached.text(), 200, { "X-MD-Cache": "HIT" }, origin);
       }
       if (age <= MAX_STALE) {
         ctx.waitUntil(refreshCache(tmdbURL.toString(), cache, cacheKey));
-        return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE" });
+        return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE" }, origin);
       }
     }
 
     try {
       const upstream = await fetch(tmdbURL.toString(), { headers: { Accept: "application/json" } });
       if (!upstream.ok) {
-        if (cached) return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE-ERROR" });
-        return makeResponse(await upstream.text(), upstream.status);
+        if (cached) return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE-ERROR" }, origin);
+        return makeResponse(await upstream.text(), upstream.status, {}, origin);
       }
       const body = await upstream.text();
       const cacheResponse = new Response(body, {
         status: 200,
-        headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", "X-MD-Fetched-At": String(now) }
+        headers: { "Content-Type": "application/json; charset=utf-8", "X-MD-Fetched-At": String(now) }
       });
       ctx.waitUntil(cache.put(cacheKey, cacheResponse));
-      return makeResponse(body, 200, { "X-MD-Cache": "MISS" });
+      return makeResponse(body, 200, { "X-MD-Cache": "MISS" }, origin);
     } catch (error) {
-      if (cached) return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE-ERROR" });
-      return makeResponse(JSON.stringify({ error: "TMDB connection failed" }), 502);
+      if (cached) return makeResponse(await cached.text(), 200, { "X-MD-Cache": "STALE-ERROR" }, origin);
+      return makeResponse(JSON.stringify({ error: "TMDB connection failed" }), 502, {}, origin);
     }
   }
 };
